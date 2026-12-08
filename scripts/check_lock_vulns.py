@@ -4,7 +4,7 @@ wheel에 포함되지 않는 운영자용 스크립트다(서버 실행과 무�
 
 사용 예(Mac 터미널):
   /Users/andykim/my_project/venv/bin/python scripts/check_lock_vulns.py
-  /Users/andykim/my_project/venv/bin/python scripts/check_lock_vulns.py --notify   # 새 항목이 있으면 macOS 알림
+  /Users/andykim/my_project/venv/bin/python scripts/check_lock_vulns.py --notify   # 새 항목이 있으면 데스크톱 알림
 
 동작:
   - requirements.lock의 `이름==버전` 행 전부를 OSV querybatch(https://api.osv.dev)로 한 번에 조회한다.
@@ -12,7 +12,7 @@ wheel에 포함되지 않는 운영자용 스크립트다(서버 실행과 무�
   - 검토를 마친 공지는 lock_vuln_reviewed.json에 사유와 함께 적는다. 거기 없는 공지만 "새 항목"으로 보고한다.
   - 종료 코드: 0 = 새 항목 없음, 1 = 새 항목 있음, 2 = 조회·파일 오류(결과를 판단할 수 없음).
     조회 실패를 "새 항목 없음"으로 바꾸지 않는다(fail-closed).
-  - --notify면 새 항목·오류가 있을 때 macOS 알림을 띄운다. 알림 문구에는 건수만 넣는다.
+  - --notify면 새 항목·오류가 있을 때 데스크톱 알림을 띄운다. 알림 문구에는 건수만 넣는다.
 """
 
 from __future__ import annotations
@@ -118,18 +118,22 @@ def new_findings(found: dict[str, list[str]], reviewed: dict) -> dict[str, list[
 
 
 def notify(title: str, message: str) -> None:
-    # 문구는 내부에서 만든 건수 문장뿐이다. 따옴표만 걸러 AppleScript 문자열을 닫지 못하게 한다.
-    safe = lambda s: s.replace("\\", "").replace('"', "")
-    subprocess.run(
-        ["osascript", "-e", f'display notification "{safe(message)}" with title "{safe(title)}"'],
-        check=False,
-        timeout=15,
-    )
+    # 문구는 내부에서 만든 건수 문장뿐이다. macOS는 osascript(따옴표를 걸러 AppleScript 문자열을 닫지 못하게 한다),
+    # 그 밖(Linux)은 notify-send. 알림 명령이 없거나 멈춰도 검사 결과(종료 코드)는 바꾸지 않는다.
+    if sys.platform == "darwin":
+        safe = lambda s: s.replace("\\", "").replace('"', "")
+        cmd = ["osascript", "-e", f'display notification "{safe(message)}" with title "{safe(title)}"']
+    else:
+        cmd = ["notify-send", "--app-name=korean-rnd-regs-mcp", "--", title, message]
+    try:
+        subprocess.run(cmd, check=False, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        print("알림 전송 실패")
 
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="requirements.lock 취약점 정기 확인(OSV)")
-    ap.add_argument("--notify", action="store_true", help="새 항목·오류가 있으면 macOS 알림")
+    ap.add_argument("--notify", action="store_true", help="새 항목·오류가 있으면 데스크톱 알림")
     args = ap.parse_args(argv)
     stamp = datetime.now(timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M %Z")
     title = "korean-rnd-regs-mcp 취약점 확인"

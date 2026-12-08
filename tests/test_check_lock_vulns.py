@@ -93,3 +93,20 @@ def test_main_exit_codes(monkeypatch, capsys):
     monkeypatch.setattr(_MOD, "query_osv", lambda pins: {"a==1": ["OLD", "NEW"]})
     assert _MOD.main([]) == 1
     assert "NEW" in capsys.readouterr().out
+
+
+def test_notify_command_per_platform_and_missing_command(monkeypatch, capsys):
+    calls = []
+    monkeypatch.setattr(_MOD.subprocess, "run", lambda cmd, **k: calls.append(cmd))
+    monkeypatch.setattr(_MOD.sys, "platform", "darwin")
+    _MOD.notify('제"목', "본문")
+    assert calls[-1][:2] == ["osascript", "-e"] and '"제목"' in calls[-1][2]
+    monkeypatch.setattr(_MOD.sys, "platform", "linux")
+    _MOD.notify("-t", "-m")
+    assert calls[-1] == ["notify-send", "--app-name=korean-rnd-regs-mcp", "--", "-t", "-m"]
+
+    def missing(cmd, **k):
+        raise FileNotFoundError(cmd[0])
+    monkeypatch.setattr(_MOD.subprocess, "run", missing)
+    _MOD.notify("t", "m")   # 알림 명령이 없어도 예외를 내지 않는다
+    assert "알림 전송 실패" in capsys.readouterr().out

@@ -414,3 +414,31 @@ def test_notify_trouble_does_not_overwrite_unreadable_state(tmp_path, monkeypatc
     (tmp_path / "state.json").write_bytes(b"\xff\xfe junk")
     chk.notify_trouble("x", "2026-11-10")
     assert notified == ["x"] and (tmp_path / "state.json").read_bytes() == b"\xff\xfe junk"
+
+
+def test_state_dir_and_notify_command_per_platform(tmp_path, monkeypatch):
+    # macOS: Application Support + osascript(따옴표·역슬래시 제거). 그 밖: XDG 상태 폴더 + notify-send.
+    monkeypatch.setattr(chk.sys, "platform", "darwin")
+    assert chk._state_dir() == Path.home() / "Library" / "Application Support" / "korean-rnd-regs-mcp"
+    cmd = chk.notify_command('제"목', '본\\문"')
+    assert cmd[:2] == ["osascript", "-e"] and cmd[2] == 'display notification "본문" with title "제목"'
+    monkeypatch.setattr(chk.sys, "platform", "linux")
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    assert chk._state_dir() == tmp_path / "korean-rnd-regs-mcp"
+    monkeypatch.delenv("XDG_STATE_HOME")
+    assert chk._state_dir() == Path.home() / ".local" / "state" / "korean-rnd-regs-mcp"
+    monkeypatch.setenv("XDG_STATE_HOME", "")
+    assert chk._state_dir() == Path.home() / ".local" / "state" / "korean-rnd-regs-mcp"
+    # "--" 뒤에 제목·본문을 그대로 넘겨, "-"로 시작하는 문구가 옵션으로 읽히지 않게 한다.
+    assert chk.notify_command("-t", "-m") == ["notify-send", "--app-name=korean-rnd-regs-mcp", "--", "-t", "-m"]
+
+
+def test_notify_returns_false_when_command_missing_or_fails(monkeypatch):
+    def missing(*a, **k):
+        raise FileNotFoundError("notify-send")
+    monkeypatch.setattr(chk.subprocess, "run", missing)
+    assert chk.notify("t", "m") is False
+    monkeypatch.setattr(chk.subprocess, "run", lambda *a, **k: SimpleNamespace(returncode=1))
+    assert chk.notify("t", "m") is False
+    monkeypatch.setattr(chk.subprocess, "run", lambda *a, **k: SimpleNamespace(returncode=0))
+    assert chk.notify("t", "m") is True

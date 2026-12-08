@@ -2,12 +2,13 @@
 
 무엇을 하는가(비프로그래머용): 서버는 배포 전에 만든 스냅샷(article_history.json)으로 조문 시행일 안내를 만든다.
 법령이 새로 시행되어 서빙 판본이 바뀌면 서버는 그 법령에 일반 문장을 낸다(틀린 정보는 내지 않는다). 이 도구는
-매일 35개 법령의 현재 판본(법령일련번호·시행일)을 운영 중인 스냅샷과 비교해, 바뀌었으면 macOS 알림으로
-알린다. 알림이 오면 스냅샷을 다시 만들어 릴리스한다.
+매일 35개 법령의 현재 판본(법령일련번호·시행일)을 운영 중인 스냅샷과 비교해, 바뀌었으면 데스크톱 알림으로
+알린다(Linux는 notify-send). 알림이 오면 스냅샷을 다시 만들어 릴리스한다.
 
-기준(운영본): `~/Library/Application Support/korean-rnd-regs-mcp/deployed_article_history.json`.
+기준(운영본): 상태 폴더의 `deployed_article_history.json`. 상태 폴더는 macOS
+`~/Library/Application Support/korean-rnd-regs-mcp/`, Linux `~/.local/state/korean-rnd-regs-mcp/`(XDG_STATE_HOME)다.
 배포·롤백으로 서버를 교체할 때 그 커밋의 스냅샷으로 갱신한다:
-  /Users/andykim/my_project/venv/bin/python scripts/check_article_history_freshness.py --record-deployed <git-ref>
+  <공유 venv>/bin/python scripts/check_article_history_freshness.py --record-deployed <git-ref>
 
 보증 범위: 서빙 판본 식별자(법령일련번호·시행일) 변경만 감지한다. 본문 정상성, 같은 판본 안의 부칙 정정은
 보증하지 않는다.
@@ -20,13 +21,14 @@
   - 조회 실패·설정 오류·실행 오류 알림은 하루 1회다(상태 trouble_alerted_on). 판본 변경 알림은 위 규칙대로.
   알림 문구에는 건수만 넣는다. 키·URL은 출력하지 않는다.
 
-예약 실행: launchd가 래퍼 ~/.local/bin/regs-snapshot-check.sh를 04:00·08:40·로그인 때 띄운다(--notify).
+예약 실행: 래퍼 ~/.local/bin/regs-snapshot-check.sh가 띄운다(--notify). Mac은 launchd 04:00·08:40·로그인,
+Linux는 systemd user 타이머 04:00·08:40(놓친 실행은 다음 기동·로그인·절전 해제 때 1회)이다.
 이 스크립트가 끝까지 성공하면(실패·설정 오류 0, 필요한 알림 전송 성공, 04:00 이후, 실행 중 기준 파일 불변) 완료 표시
 snapshot-check-done-date에 오늘 날짜를 쓰고, 래퍼는 그날 남은 실행을 건너뛴다. --record-deployed는 완료 표시를 지워
 다음 예약 실행이 새 기준으로 다시 확인하게 한다. 표시를 지우면 같은 날 다시 확인한다.
 
 사용:
-  /Users/andykim/my_project/venv/bin/python scripts/check_article_history_freshness.py --notify
+  <공유 venv>/bin/python scripts/check_article_history_freshness.py --notify
 종료 코드: 0 = 변화 없음 / 1 = 판본 변경 있음 / 2 = 조회 실패·설정 오류 있음(변경보다 우선) / 3 = 키 없음
 """
 
@@ -45,7 +47,17 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-STATE_DIR = Path.home() / "Library" / "Application Support" / "korean-rnd-regs-mcp"
+
+
+def _state_dir() -> Path:
+    """상태 폴더. macOS는 Application Support, 그 밖(Linux)은 XDG 상태 폴더(기본 ~/.local/state)."""
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "korean-rnd-regs-mcp"
+    base = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
+    return Path(base) / "korean-rnd-regs-mcp"
+
+
+STATE_DIR = _state_dir()
 BASELINE_PATH = STATE_DIR / "deployed_article_history.json"
 STATE_PATH = STATE_DIR / "snapshot-check-state.json"
 DONE_MARK_PATH = STATE_DIR / "snapshot-check-done-date"  # 래퍼가 읽는 "오늘 확인 완료" 표시(이 스크립트가 씀)
@@ -158,12 +170,18 @@ def write_atomic(path: Path, text: str) -> None:
         raise
 
 
+def notify_command(title: str, message: str) -> list[str]:
+    """알림 명령. macOS는 osascript, 그 밖(Linux)은 notify-send."""
+    if sys.platform == "darwin":
+        safe = lambda s: s.replace("\\", "").replace('"', "")
+        return ["osascript", "-e", f'display notification "{safe(message)}" with title "{safe(title)}"']
+    return ["notify-send", "--app-name=korean-rnd-regs-mcp", "--", title, message]
+
+
 def notify(title: str, message: str) -> bool:
-    """macOS 알림. 문구는 내부에서 만든 건수 문장뿐이다. 성공(반환 코드 0)이면 True."""
-    safe = lambda s: s.replace("\\", "").replace('"', "")
+    """데스크톱 알림. 문구는 내부에서 만든 건수 문장뿐이다. 성공(반환 코드 0)이면 True."""
     try:
-        r = subprocess.run(["osascript", "-e", f'display notification "{safe(message)}" with title "{safe(title)}"'],
-                           check=False, timeout=15, capture_output=True)
+        r = subprocess.run(notify_command(title, message), check=False, timeout=15, capture_output=True)
         return r.returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False
@@ -367,7 +385,7 @@ def mark_done(now: datetime, snapshot: str, raw: bytes) -> None:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="조문별 변경 이력 스냅샷의 판본 신선도 확인")
-    ap.add_argument("--notify", action="store_true", help="변경·실패·설정 오류가 있으면 macOS 알림(예약 실행용)")
+    ap.add_argument("--notify", action="store_true", help="변경·실패·설정 오류가 있으면 데스크톱 알림(예약 실행용)")
     ap.add_argument("--snapshot", default=str(BASELINE_PATH), help="비교 기준 스냅샷 경로(기본: 운영본 사본)")
     ap.add_argument("--record-deployed", metavar="GIT_REF", help="배포·롤백한 커밋의 스냅샷을 기준으로 저장하고 끝냄")
     args = ap.parse_args(argv)
