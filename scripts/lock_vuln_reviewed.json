@@ -21,6 +21,16 @@
       "decision": "v0.65.0에서 1.30.0으로 수정 예정(세션 30분 유휴 만료 기본 적용·동시 1만 상한, 보안 강화 시리즈 C단계)",
       "reviewed": "2026-11-04"
     },
+    "GHSA-mf5v-w3w3-f6cg": {
+      "package": "opentelemetry-api",
+      "decision": "v0.67.0에서 1.45.2로 수정 예정(traceparent 해석 O(N²) 서비스 거부, 도달 확인 2026-11-23·compose OTEL_PROPAGATORS=none으로 완화 중)",
+      "reviewed": "2026-12-13"
+    },
+    "GHSA-vvf4-9x63-8xvv": {
+      "package": "dnspython",
+      "decision": "v0.67.0에서 2.9.2로 수정 예정(메모리·CPU 과다 사용, 도달 경로 없음 — email-validator 경유 설치, 이메일 검증·DNS wire 파싱 미사용, DNS는 시스템 resolver)",
+      "reviewed": "2026-12-13"
+    },
     "GHSA-7xgj-8392-5q4r": {
       "package": "fastmcp/fastmcp-slim",
       "decision": "도달 경로 없음(transform·component auth 미사용)",
