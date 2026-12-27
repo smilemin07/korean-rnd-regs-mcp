@@ -26,11 +26,15 @@ RULES = {"국가연구개발혁신법": "innovation_act"}
 
 class Clock:
     def __init__(self, t):
-        self.t, self.m, self.skew = t, 1000.0, timedelta(0)
+        self.t, self.m, self.skew, self.running = t, 1000.0, timedelta(0), []
 
-    def go(self, delta):
+    def go(self, delta, alive=True):
+        """시간을 보낸다. alive면 그동안 저장 스레드가 돌고 있었던 것으로 둔다(멈춘 서버가 아님)."""
         self.t += delta
         self.m += delta.total_seconds()
+        for s in self.running if alive else ():
+            if s._ready:
+                s._alive = self.m
 
     def wall(self):
         return self.t + self.skew
@@ -50,6 +54,7 @@ def box(tmp_path):
     def make(clock, open_=True):
         s = up.PeriodStats(str(d), str(p), RULES, wall=clock.wall, mono=clock.mono)
         opened.append(s)
+        clock.running.append(s)
         if open_:
             s._open()
             s._tick()
@@ -219,13 +224,25 @@ def test_user_definition(box):
     assert (w["calls_no_key"], w["calls_unverified"], w["fail"]) == (1, 1, {"no_key": 1, "no_result": 1, "key_error": 1})
 
 
+def test_rule_lookup_counts_only_original_text(box):
+    """규정별 조회 = 원문을 돌려준 상세 조회만. 문서 목록·별표 안내(본문 없음)는 세지 않는다."""
+    s = box.make(Clock(T(2026, 12, 1)))
+    base = {"document_title": "국가연구개발혁신법"}
+    for extra in ({"unit_type": "document"}, {"content": "안내", "content_format": "oversized_pointer"},
+                  {"content": "안내", "content_format": "external_file_only"}):
+        s.note_call("get_provision_detail", "a", True, R(**base, **extra))
+    assert s._s["month"]["rules"] == {}
+    s.note_call("get_provision_detail", "a", True, R(**base, content="제1조", content_format="plain_text_verbatim"))
+    assert s._s["month"]["rules"] == {"innovation_act": 1} and s._s["week"]["tools"] == {"get_provision_detail": 4}
+
+
 def test_details_and_small_group_suppression(box):
     c = Clock(T(2026, 11, 30))  # 월요일
     s = box.make(c)
-    det = R(document_title="국가연구개발혁신법", content="x")
+    det = R(document_title="국가연구개발혁신법", content="x", content_format="plain_text_verbatim")
     for i in range(4):
         s.note_call("get_provision_detail", f"k{i}", True, det)
-    s.note_call("get_provision_detail", "k0", True, R(document_title="모르는 제목"))
+    s.note_call("get_provision_detail", "k0", True, R(document_title="모르는 제목", content_format="plain_text_verbatim"))
     s.note_http("/mcp", False)
     s.note_http("/mcp", True)
     s.note_http("/health", False)
@@ -377,6 +394,23 @@ def test_short_restart_is_complete_long_gap_is_marked(box):
     d = closed(s, "day")
     assert [d[f"2026-12-0{i}"]["incomplete"] for i in range(2, 8)] == [1, 1, 1, 1, 0, 0]
     assert s._s["incomplete"]["month"] == s._s["incomplete"]["year"] == s._s["incomplete"]["all"] == 1
+
+
+@pytest.mark.parametrize("request_first", [True, False])
+def test_pause_without_exit_marks_skipped_days(box, request_first):
+    """프로세스가 살아 있는 채 멈췄다 깨어난 날(호스트 절전·docker pause)은 0명이 아니라 불완전이다."""
+    c = Clock(T(2026, 11, 30))
+    s = box.make(c)
+    c.go(2 * ONE)
+    s._tick()
+    c.go(4 * ONE, alive=False)
+    if request_first:
+        s.note_call("search_provision", "a", True, OK)
+    s._tick()
+    c.go(2 * ONE)
+    s._tick()
+    d = closed(s, "day")
+    assert [d[f"2026-12-0{i}"]["incomplete"] for i in range(1, 8)] == [0, 1, 1, 1, 1, 1, 0]
 
 
 def test_calls_before_ready_mark_incomplete(box):

@@ -49,8 +49,8 @@ STATE_MAX_BYTES = 5_000_000
 KEY_MAX_LEN = 256              # main의 관문과 같은 상한
 TICK_S = 10.0                  # 바뀐 것이 있을 때 저장하는 주기
 RETRY_S = 60.0                 # 열기에 실패했을 때 다시 하는 주기
-HEARTBEAT_S = 300.0            # 바뀐 것이 없어도 저장 시각을 갱신하는 주기
-GAP_S = 600.0                  # 저장 시각과 이만큼 벌어지면 그 구간을 incomplete로 본다
+HEARTBEAT_S = 60.0             # 바뀐 것이 없어도 저장 시각을 갱신하는 주기
+GAP_S = 600.0                  # 서버가 멈춘 시간이 이만큼이면 그 구간을 incomplete로 본다
 DRIFT_S = 300.0                # 벽시계가 경과 시간과 이만큼 어긋나면 시계 이상
 HOLD_ACCEPT_S = 3600.0         # 어긋난 시각이 이만큼 그대로면 스레드가 새 기준으로 받아들인다
 GAP_MAX_DAYS = 400
@@ -150,6 +150,7 @@ class PeriodStats:
         self._dirty = False
         self._report_due = False
         self._saved_mono = 0.0
+        self._alive = 0.0             # 스레드가 마지막으로 돈 경과 초(멈췄다 깨어난 구간을 알아보려고)
         self._anchor: tuple[float, float] | None = None  # (벽시계 초, 경과 초)
         self._hold: tuple[float, float] | None = None    # (어긋난 정도, 시작한 경과 초)
         self._lock_fd: int | None = None
@@ -173,7 +174,8 @@ class PeriodStats:
             rule = None
             if tool == "get_provision_detail" and fail is None:
                 sc = getattr(result, "structured_content", None) or {}
-                rule = self._rules.get(sc.get("document_title"))
+                if sc.get("content_format") == "plain_text_verbatim":  # 원문을 돌려준 것만(문서 목록·별표 안내 제외)
+                    rule = self._rules.get(sc.get("document_title"))
             with self._lock:
                 if not self._enter():
                     return
@@ -217,11 +219,15 @@ class PeriodStats:
         if not self._clock_ok(now):
             self._mark_incomplete()
             return False
-        self._roll(now.date())
+        self._roll(now.date(), gap=self._was_paused())
         if now.date() < date.fromisoformat(self._s["day"]):
             self._mark_incomplete()  # 시계가 이미 마감한 날로 돌아감 — 열린 날에 센다
             self._mark_closed_incomplete(now.date())
         return True
+
+    def _was_paused(self) -> bool:
+        """프로세스가 꺼지지 않은 채 멈췄다 깨어났는가(호스트 절전·docker pause). 스레드가 오래 막힌 경우도 든다."""
+        return self._mono() - self._alive > GAP_S
 
     # --- 시계 --------------------------------------------------------------
     def _clock_ok(self, now: datetime) -> bool:
@@ -252,6 +258,7 @@ class PeriodStats:
         with self._lock:
             self._anchor, self._hold = (self._wall().timestamp(), self._mono()), None
             self._mark_incomplete()
+            self._alive = self._mono()
             self._ready, self._missed = True, False
 
     @staticmethod
@@ -366,6 +373,7 @@ class PeriodStats:
             if self._missed:
                 self._mark_incomplete()
             self._missed = False
+            self._alive = self._mono()
             self._dirty = self._report_due = True  # 직전에 보고 파일만 못 쓰고 꺼졌을 수 있어 늘 다시 쓴다
             self._ready = True
 
@@ -426,9 +434,10 @@ class PeriodStats:
             now = self._wall()
             ok = self._clock_ok(now)
             if ok:
-                self._roll(now.date())
+                self._roll(now.date(), gap=self._was_paused())
             else:
                 self._mark_incomplete()
+            self._alive = self._mono()
             s = self._s
             status = "clock_hold" if not ok else "clock_behind" if now.date().isoformat() < s["day"] else "ok"
             if self._dirty or self._mono() - self._saved_mono >= HEARTBEAT_S:
@@ -517,8 +526,11 @@ class PeriodStats:
         if cur == self._status:
             return
         self._status = cur
-        logger.info("event=usage_store status=%s reason=%s gen=%s rev=%s", status, reason or "-",
-                    self._s.get("gen", "-"), self._s.get("rev", "-"))
+        try:
+            logger.info("event=usage_store status=%s reason=%s gen=%s rev=%s", status, reason or "-",
+                        self._s.get("gen", "-"), self._s.get("rev", "-"))
+        except Exception:  # noqa: BLE001 — 로그 실패로 스레드가 끝나지 않게
+            pass
 
 
 # --- 상태 모양 ---------------------------------------------------------------

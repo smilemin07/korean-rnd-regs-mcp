@@ -118,7 +118,7 @@ def render(r: dict, created: str, revised: str, titles: dict[str, str]) -> str:
                 *_table(["주(월요일)", "호출", "tool별", "실패", "0건 검색", "키 없음", "비고"], rows)]
     for k in sorted(c["month"], reverse=True):
         e = c["month"][k]
-        out += ["", f"## 규정별 조회 {k}", "", f"- 상세 조회 {e['lookups']}회" + ("" if "rules" in e else " (이용자 5명 미만이라 내역 없음)")]
+        out += ["", f"## 규정별 조회 {k}", "", f"- 원문 조회 {e['lookups']}회" + ("" if "rules" in e else " (이용자 5명 미만이라 내역 없음)")]
         if e.get("rules"):
             top = sorted(e["rules"].items(), key=lambda kv: (-kv[1], kv[0]))
             out += ["", *_table(["규정", "조회"], [[titles.get(i, i), n] for i, n in top])]

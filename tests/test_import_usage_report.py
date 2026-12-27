@@ -28,7 +28,8 @@ def made(tmp_path_factory):
     s = up.PeriodStats(str(t / "d"), str(t / "p"), {"국가연구개발혁신법": "innovation_act"},
                        wall=lambda: now[0], mono=lambda: now[0].timestamp())
     s._open()
-    ok = SimpleNamespace(structured_content={"document_title": "국가연구개발혁신법", "content": "x"})
+    ok = SimpleNamespace(structured_content={"document_title": "국가연구개발혁신법", "content": "x",
+                                            "content_format": "plain_text_verbatim"})
     for i in range(6):
         s.note_call("get_provision_detail", f"k{i}", True, ok)
     s.note_call("search_provision", "k0", True, SimpleNamespace(structured_content={"results": []}))
