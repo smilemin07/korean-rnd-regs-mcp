@@ -25,6 +25,8 @@ STALE = timedelta(days=2)
 TITLE = "SP1 - rnd-regs-mcp - 기록 - 기간별 이용 현황"
 MARK_RE = re.compile(r"^<!-- usage-report gen=([0-9a-f]{8}) rev=(\d{1,12}) -->$", re.M)
 KEY_RE = {"day": r"\d{4}-\d{2}-\d{2}", "week": r"\d{4}-\d{2}-\d{2}", "month": r"\d{4}-\d{2}", "year": r"\d{4}"}
+EXTRA_INTS = {"week": {"calls"}, "month": {"lookups"}}
+DETAIL = {"week": {"tools", "fail", "search", "calls_no_key", "calls_unverified", "http_no_key"}, "month": {"rules"}}
 FAIL_LABEL = {"no_key": "키 없음", "key_error": "키 오류", "transient": "일시 오류·혼잡",
               "not_found_input": "못 찾음·입력 오류", "no_result": "결과 없음", "partial": "일부 실패",
               "unclassified": "분류 못 함"}
@@ -38,18 +40,22 @@ def parse(text: str) -> dict:
     """보고 파일 → 검증한 dict. 숫자와 정해진 이름만 받는다."""
     try:
         r = json.loads(text)
-        assert r["schema"] == 1 and re.fullmatch(r"[0-9a-f]{8}", r["gen"]) and type(r["rev"]) is int
-        assert re.fullmatch(r"\d{4}-\d{2}-\d{2}", r["started"])
         r["_at"] = datetime.fromisoformat(r["generated_at"])
-        assert r["_at"].tzinfo is not None
+        ok = (r["schema"] == 1 and re.fullmatch(r"[0-9a-f]{8}", r["gen"]) and type(r["rev"]) is int
+              and re.fullmatch(r"\d{4}-\d{2}-\d{2}", r["started"]) and r["_at"].tzinfo is not None
+              and type(r["incomplete_all"]) is int and type(r["saturated"]) is int)
         for p, pat in KEY_RE.items():
+            ints = {"users", "new", "returning", "total", "incomplete"} | EXTRA_INTS.get(p, set())
             for k, e in r["closed"][p].items():
-                assert re.fullmatch(pat, k)
-                assert all(type(e[f]) is int for f in ("users", "new", "returning", "total", "incomplete"))
-                for v in e.values():
-                    assert type(v) is int or all(
-                        re.fullmatch(r"[a-z0-9_]{1,60}", n) and type(c) is int for n, c in v.items())
-    except (ValueError, KeyError, TypeError, AttributeError, AssertionError) as exc:
+                detail = set(e) - ints
+                ok = ok and re.fullmatch(pat, k) and all(type(e[f]) is int for f in ints)
+                ok = ok and (not detail or detail == DETAIL.get(p))
+                for f in detail:
+                    ok = ok and (type(e[f]) is int if f.startswith(("calls_", "http_")) else all(
+                        re.fullmatch(r"[a-z0-9_]{1,60}", n) and type(c) is int for n, c in e[f].items()))
+        if not ok:
+            raise ValueError
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
         raise Stop("보고 파일을 해석할 수 없습니다") from exc
     return r
 
@@ -88,7 +94,9 @@ def render(r: dict, created: str, revised: str, titles: dict[str, str]) -> str:
            "- 불완전 = 서버나 집계가 꺼진 구간 등이 있어 실제보다 작을 수 있다. 기록을 시작한 날·주·월·연도 불완전이다.",
            "- 이용자가 5명 미만인 주·달은 내역 없이 합계만 남는다.",
            "- 마감된 기간만 나온다. 일별 이용자 수는 「일별 이용 현황」 노트와 정의가 달라 다를 수 있다."]
-    if r.get("saturated"):
+    if r["incomplete_all"]:
+        out.append("- 세지 못한 구간이 있어 누적은 실제보다 작을 수 있다.")
+    if r["saturated"]:
         out.append("- 가명 상한(1만)에 닿아 그 뒤 새 키는 세지 못했다.")
     for p, name, col in (("year", "연별", "연"), ("month", "월별", "월"), ("week", "주별", "주(월요일)"), ("day", "일별", "날짜")):
         out += ["", f"## {name}", ""]
@@ -110,7 +118,7 @@ def render(r: dict, created: str, revised: str, titles: dict[str, str]) -> str:
                 *_table(["주(월요일)", "호출", "tool별", "실패", "0건 검색", "키 없음", "비고"], rows)]
     for k in sorted(c["month"], reverse=True):
         e = c["month"][k]
-        out += ["", f"## 규정별 조회 {k}", "", f"- 원문 조회 {e['lookups']}회" + ("" if "rules" in e else " (이용자 5명 미만이라 내역 없음)")]
+        out += ["", f"## 규정별 조회 {k}", "", f"- 상세 조회 {e['lookups']}회" + ("" if "rules" in e else " (이용자 5명 미만이라 내역 없음)")]
         if e.get("rules"):
             top = sorted(e["rules"].items(), key=lambda kv: (-kv[1], kv[0]))
             out += ["", *_table(["규정", "조회"], [[titles.get(i, i), n] for i, n in top])]

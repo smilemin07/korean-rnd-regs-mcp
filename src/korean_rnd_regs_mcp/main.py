@@ -4517,7 +4517,7 @@ def _start_period_stats() -> None:
     """켤 수 있으면 켠다. 실패해도 서버는 집계 없이 그대로 뜬다(디스크 작업은 전부 자기 스레드에서)."""
     global _period_stats
     try:
-        s = _usage_periods.from_env({r.title: r.id for r in load_manifest()})
+        s = _usage_periods.from_env(lambda: {r.title: r.id for r in load_manifest()})
         if s is not None:
             s.start()
             _period_stats = s

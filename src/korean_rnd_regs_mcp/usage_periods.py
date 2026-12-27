@@ -24,6 +24,7 @@ import hmac
 import json
 import logging
 import os
+import re
 import secrets
 import threading
 import time
@@ -51,11 +52,14 @@ RETRY_S = 60.0                 # 열기에 실패했을 때 다시 하는 주기
 HEARTBEAT_S = 300.0            # 바뀐 것이 없어도 저장 시각을 갱신하는 주기
 GAP_S = 600.0                  # 저장 시각과 이만큼 벌어지면 그 구간을 incomplete로 본다
 DRIFT_S = 300.0                # 벽시계가 경과 시간과 이만큼 어긋나면 시계 이상
-HOLD_ACCEPT_S = 3600.0         # 어긋난 시각이 이만큼 그대로면 새 기준으로 받아들인다
+HOLD_ACCEPT_S = 3600.0         # 어긋난 시각이 이만큼 그대로면 스레드가 새 기준으로 받아들인다
 GAP_MAX_DAYS = 400
 _KST = timezone(timedelta(hours=9))
 _ONE = timedelta(days=1)
-_TRANSIENT_CODES = frozenset({"timeout", "parse_failed", "rate_limited"})
+_PERIODS = ("day", "week", "month", "year")
+_PEPPER_RE = re.compile(rb"[0-9a-f]{64}")  # openssl rand -hex 32
+_HASH_RE = re.compile(r"[0-9a-f]{32}")
+_LABEL_RE = re.compile(r"\*|\d{4}|\d{4}-(0[1-9]|1[0-2])|\d{4}-\d{2}-\d{2}")
 
 
 # --- 순수 함수 --------------------------------------------------------------
@@ -85,7 +89,7 @@ def count_users(users: dict[str, str], day: date) -> dict[str, int]:
     for v in users.values():
         if len(v) == 10:
             n["day"] += v == t
-            n["week"] += v >= week  # 날짜가 남아 있으면 이번 주(또는 아직 뭉개지 않은 지난주) — 문자열 비교
+            n["week"] += week <= v <= t
         n["month"] += v[:7] == t[:7]
         n["year"] += v[:4] == t[:4]
     return n
@@ -116,11 +120,11 @@ def classify(tool: str, has_key: bool, result: object) -> tuple[str | None, str 
         return "partial", None
     if "auth_failed" in codes:
         return ("key_error" if has_key else "no_key"), None
-    if codes & _TRANSIENT_CODES:
+    if any(c in ("timeout", "rate_limited") or c.endswith(("parse_failed", "_unavailable")) for c in codes):
         return "transient", None
     if codes and all(c == "not_found" or c.startswith("invalid_") for c in codes):
         return "not_found_input", None
-    return "transient", None
+    return "unclassified", None
 
 
 class _Off(Exception):
@@ -216,6 +220,7 @@ class PeriodStats:
         self._roll(now.date())
         if now.date() < date.fromisoformat(self._s["day"]):
             self._mark_incomplete()  # 시계가 이미 마감한 날로 돌아감 — 열린 날에 센다
+            self._mark_closed_incomplete(now.date())
         return True
 
     # --- 시계 --------------------------------------------------------------
@@ -230,11 +235,29 @@ class PeriodStats:
             return True
         if self._hold is None or abs(drift - self._hold[0]) > DRIFT_S:
             self._hold = (drift, mono)
-        elif mono - self._hold[1] >= HOLD_ACCEPT_S:
-            self._anchor, self._hold = (wall, mono), None
-            self._mark_incomplete()
-            return True
         return False
+
+    def _accept_clock(self) -> None:
+        """(스레드) 어긋난 시각이 한 시간 그대로면 받아들인다. 건너뛴 날은 전부 incomplete로 마감한다.
+
+        여러 날 마감은 오래 걸릴 수 있어, 집계를 잠시 끄고(요청은 그냥 지나간다) 잠금 밖에서 한다.
+        """
+        with self._lock:
+            if self._hold is None or self._mono() - self._hold[1] < HOLD_ACCEPT_S:
+                return
+            self._ready = False
+        now = self._wall()
+        self._check_behind(self._s, now)
+        self._roll(now.date(), gap=True)
+        with self._lock:
+            self._anchor, self._hold = (self._wall().timestamp(), self._mono()), None
+            self._mark_incomplete()
+            self._ready, self._missed = True, False
+
+    @staticmethod
+    def _check_behind(state: dict, now: datetime) -> None:
+        if (now.date() - date.fromisoformat(state["day"])).days > GAP_MAX_DAYS:
+            raise _Off("gap_too_long")
 
     # --- 마감(잠금 안) ------------------------------------------------------
     def _roll(self, today: date, gap: bool = False) -> None:
@@ -249,6 +272,7 @@ class PeriodStats:
         s = self._s
         n = count_users(s["users"], day)
         nxt = day + _ONE
+        users = {k: coarsen(v, nxt) for k, v in s["users"].items()}  # 실패할 수 있는 계산을 먼저 끝낸다
         closed, inc, base = s["closed"], s["incomplete"], s["base"]
 
         def entry(p: str) -> dict:
@@ -278,7 +302,7 @@ class PeriodStats:
         if nxt.year != day.year:
             closed["year"][day.isoformat()[:4]] = entry("year")
         s["day"] = nxt.isoformat()
-        s["users"] = {k: coarsen(v, nxt) for k, v in s["users"].items()}
+        s["users"] = users
         self._dirty = self._report_due = True
 
     def _mark_incomplete(self) -> None:
@@ -288,51 +312,74 @@ class PeriodStats:
                 inc[k] = 1
             self._dirty = True
 
+    def _mark_closed_incomplete(self, d: date) -> None:
+        t = d.isoformat()
+        for p, k in (("day", t), ("week", monday(d).isoformat()), ("month", t[:7]), ("year", t[:4])):
+            e = self._s["closed"][p].get(k)
+            if e and not e["incomplete"]:
+                self._s["closed"][p][k] = {**e, "incomplete": 1}  # 저장 중인 사본과 나눠 쓰므로 새로 만든다
+                self._dirty = self._report_due = True
+
     # --- 열기(스레드) -------------------------------------------------------
     def _open(self) -> None:
         """배타 잠금 → 읽기 → 집계 시작. 실패하면 _Off. 읽기 전에는 아무것도 저장하지 않는다."""
         pepper = self._read_pepper()
         self._take_lock()
+        try:
+            self._load(pepper)
+        except BaseException:
+            self._release_lock()
+            raise
+
+    def _load(self, pepper: bytes) -> None:
         for name in os.listdir(self._dir):
             if name.startswith(".usage-") and name.endswith(".tmp"):
-                os.unlink(os.path.join(self._dir, name))
-        now = self._wall()
+                try:
+                    os.unlink(os.path.join(self._dir, name))
+                except OSError:
+                    pass
         check = hmac.new(pepper, b"usage-pepper-check", hashlib.sha256).hexdigest()[:16]
         report = self._read_json(REPORT_NAME, "report_corrupt")
         state = self._read_json(STATE_NAME, "state_corrupt")
         if state is None:
             if report is not None:
                 raise _Off("state_missing")  # 있던 상태가 사라짐 — 누적을 몰래 처음부터 세지 않는다
-            state = _new_state(now, check)
+            state = _new_state(self._wall(), check)
+            self._missed = False  # 기록의 시작이라 그 전의 호출은 빠진 것이 아니다
+        now = self._wall()
         _validate(state)
         if state["pepper_check"] != check:
             raise _Off("pepper_mismatch")
-        if report is not None and (report.get("gen") != state["gen"] or report.get("rev", 0) > state["rev"]):
-            raise _Off("state_older_than_report")
-        behind = (now.date() - date.fromisoformat(state["day"])).days
-        if behind > GAP_MAX_DAYS:
-            raise _Off("gap_too_long")
-        gap = abs(now.timestamp() - state["saved_at"]) > GAP_S
+        if report is not None:
+            if not isinstance(report.get("gen"), str) or type(report.get("rev")) is not int:
+                raise _Off("report_corrupt")
+            if report["gen"] != state["gen"] or report["rev"] > state["rev"]:
+                raise _Off("state_older_than_report")
+        self._check_behind(state, now)
+        gap = self._missed or abs(now.timestamp() - state["saved_at"]) > GAP_S
         # _ready가 False인 동안 요청은 _s를 건드리지 않는다. 여러 날 마감은 오래 걸릴 수 있어 잠금 밖에서 한다.
         self._s, self._pepper = state, pepper
         self._anchor, self._hold = None, None
         self._roll(now.date(), gap=gap)
         with self._lock:
-            self._clock_ok(now)
+            self._clock_ok(self._wall())  # 읽기가 오래 걸렸을 수 있어 두 시계를 여기서 함께 읽는다
             if self._missed:
                 self._mark_incomplete()
-            self._dirty = True
-            self._report_due = self._report_due or report is None
+            self._missed = False
+            self._dirty = self._report_due = True  # 직전에 보고 파일만 못 쓰고 꺼졌을 수 있어 늘 다시 쓴다
             self._ready = True
 
     def _read_pepper(self) -> bytes:
         try:
             with open(os.path.join(self._pepper_dir, PEPPER_NAME), "rb") as f:
                 v = f.read(1024).strip()
+            same = os.path.realpath(self._pepper_dir) == os.path.realpath(self._dir)
         except OSError:
             raise _Off("pepper_unreadable") from None
-        if len(v) < 32:
-            raise _Off("pepper_too_short")
+        if not _PEPPER_RE.fullmatch(v):
+            raise _Off("pepper_bad_format")
+        if same:
+            raise _Off("pepper_in_data_dir")
         return v
 
     def _take_lock(self) -> None:
@@ -353,6 +400,11 @@ class PeriodStats:
             raise _Off("dir_unusable") from None
         self._lock_fd = fd
 
+    def _release_lock(self) -> None:
+        if self._lock_fd is not None:
+            os.close(self._lock_fd)
+            self._lock_fd = None
+
     def _read_json(self, name: str, reason: str) -> dict | None:
         try:
             with open(os.path.join(self._dir, name), encoding="utf-8") as f:
@@ -368,29 +420,30 @@ class PeriodStats:
     # --- 저장(스레드) -------------------------------------------------------
     def _tick(self) -> None:
         """지난 날을 마감하고, 바뀐 것이 있으면 저장한다. 디스크 작업은 잠금 밖에서 한다."""
-        report = None
+        self._accept_clock()
+        report = snap = None
         with self._lock:
             now = self._wall()
             ok = self._clock_ok(now)
             if ok:
                 self._roll(now.date())
-                if (now.timestamp() - self._anchor[0]) - (self._mono() - self._anchor[1]) >= -DRIFT_S:
-                    self._anchor = (now.timestamp(), self._mono())  # 뒤로 간 시각은 기준으로 삼지 않는다
             else:
                 self._mark_incomplete()
-            if not self._dirty and self._mono() - self._saved_mono < HEARTBEAT_S:
-                self._set_status("ok" if ok else "clock_hold", "")
-                return
             s = self._s
-            s["rev"] += 1
-            if ok:  # 시계가 이상한 동안의 시각은 남기지 않는다
-                s["saved_at"] = int(now.timestamp())
-            snap = _copy_state(s)
-            if self._report_due:
-                report = {k: snap[k] for k in ("schema", "gen", "started", "rev", "saturated", "closed")}
-                report["generated_at"] = now.isoformat(timespec="seconds")
-                report["incomplete_all"] = snap["incomplete"]["all"]
-            self._dirty = False
+            status = "clock_hold" if not ok else "clock_behind" if now.date().isoformat() < s["day"] else "ok"
+            if self._dirty or self._mono() - self._saved_mono >= HEARTBEAT_S:
+                s["rev"] += 1
+                if status == "ok":  # 시계가 이상한 동안의 시각은 남기지 않는다
+                    s["saved_at"] = int(now.timestamp())
+                snap = _copy_state(s)
+                if self._report_due:
+                    report = {k: snap[k] for k in ("schema", "gen", "started", "rev", "saturated", "closed")}
+                    report["generated_at"] = now.isoformat(timespec="seconds")
+                    report["incomplete_all"] = snap["incomplete"]["all"]
+                self._dirty = self._report_due = False
+        if snap is None:
+            self._set_status(status, "")
+            return
         try:
             data = json.dumps(snap, ensure_ascii=False, sort_keys=True).encode("utf-8")
             if len(data) > STATE_MAX_BYTES:
@@ -399,23 +452,21 @@ class PeriodStats:
             if report is not None:  # 상태를 먼저 확정한다 — 보고가 상태보다 앞서지 않게
                 self._write(REPORT_NAME, json.dumps(report, ensure_ascii=False, sort_keys=True,
                                                     indent=1).encode("utf-8"), 0o640)
-        except Exception as e:  # noqa: BLE001
+        except OSError as e:
             with self._lock:
                 self._dirty = True
-            self._set_status("save_error", str(e) if isinstance(e, _Off) else type(e).__name__)
+                self._report_due = self._report_due or report is not None
+            self._set_status("save_error", type(e).__name__)
             return
-        with self._lock:
-            if report is not None and report["closed"]["day"].keys() == self._s["closed"]["day"].keys():
-                self._report_due = False
-            self._saved_mono = self._mono()
-        self._set_status("ok" if ok else "clock_hold", "")
+        self._saved_mono = self._mono()
+        self._set_status(status, "")
 
     def _write(self, name: str, data: bytes, mode: int) -> None:
         tmp = os.path.join(self._dir, f".usage-{name}.tmp")
         fd = os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
         try:
-            os.fchmod(fd, mode)  # umask와 무관하게. 그룹은 폴더의 setgid를 물려받는다
             with os.fdopen(fd, "wb") as f:
+                os.fchmod(f.fileno(), mode)  # umask와 무관하게. 그룹은 폴더의 setgid를 물려받는다
                 f.write(data)
                 f.flush()
                 os.fsync(f.fileno())
@@ -442,9 +493,7 @@ class PeriodStats:
         self._stop.set()
         if self._thread:
             self._thread.join(5)
-        if self._lock_fd is not None:
-            os.close(self._lock_fd)
-            self._lock_fd = None
+        self._release_lock()
 
     def _run(self) -> None:
         wait = 0.0
@@ -454,16 +503,17 @@ class PeriodStats:
                 if not self._ready:
                     self._open()
                 self._tick()
-            except _Off as e:
+            except Exception as e:  # noqa: BLE001 — 예외 본문은 경로를 담을 수 있어 종류만 남긴다
+                # 메모리 상태를 버리고, 다음에 마지막으로 저장된 파일부터 다시 연다.
                 wait = RETRY_S
-                self._set_status("off", str(e))
-            except Exception as e:  # noqa: BLE001 — 예외 본문은 경로를 담을 수 있어 종류만
-                wait = RETRY_S
-                self._set_status("error" if self._ready else "off", type(e).__name__)
+                with self._lock:
+                    self._ready, self._missed = False, True
+                self._release_lock()
+                self._set_status("off", str(e) if isinstance(e, _Off) else type(e).__name__)
 
     def _set_status(self, status: str, reason: str) -> None:
-        """상태가 바뀔 때와 날짜가 바뀔 때 로그 한 줄. 키·가명·경로는 쓰지 않는다."""
-        cur = (status, reason, self._s.get("day", "") if self._ready else "")
+        """(스레드·잠금 밖) 상태가 바뀔 때와 날짜가 바뀔 때 로그 한 줄. 키·가명·경로는 쓰지 않는다."""
+        cur = (status, reason, self._wall().date().isoformat())
         if cur == self._status:
             return
         self._status = cur
@@ -477,33 +527,44 @@ def _new_week() -> dict:
 
 
 def _new_state(now: datetime, check: str) -> dict:
-    periods = ("day", "week", "month", "year")
     return {
         "schema": SCHEMA, "gen": secrets.token_hex(4), "started": now.date().isoformat(), "rev": 0,
         "saved_at": int(now.timestamp()), "pepper_check": check, "day": now.date().isoformat(),
         "users": {}, "saturated": 0, "week": _new_week(), "month": {"rules": {}},
-        "base": dict.fromkeys(periods, 0),
+        "base": dict.fromkeys(_PERIODS, 0),
         # 첫 날·주·월·연은 중간에 시작하므로 처음부터 incomplete다. 누적은 기록 시작 이후라는 뜻이라 0.
-        "incomplete": {**dict.fromkeys(periods, 1), "all": 0},
-        "closed": {p: {} for p in periods},
+        "incomplete": {**dict.fromkeys(_PERIODS, 1), "all": 0},
+        "closed": {p: {} for p in _PERIODS},
     }
 
 
 def _validate(s: dict) -> None:
-    """읽은 상태의 모양을 확인한다. 하나라도 어긋나면 덮어쓰지 않고 멈춘다."""
+    """읽은 상태를 확인한다. 하나라도 어긋나면 덮어쓰지 않고 멈춘다."""
+    def num(v) -> bool:
+        return type(v) is int and v >= 0
+
+    def counters(v) -> bool:
+        return isinstance(v, dict) and all(isinstance(k, str) and num(n) for k, n in v.items())
+
     try:
         if s["schema"] != SCHEMA:
             raise _Off("schema_mismatch")
-        date.fromisoformat(s["day"])
+        day = date.fromisoformat(s["day"])
         date.fromisoformat(s["started"])
-        ok = (all(isinstance(s[k], int) for k in ("rev", "saved_at", "saturated"))
+        for h, v in s["users"].items():
+            if not (_HASH_RE.fullmatch(h) and _LABEL_RE.fullmatch(v)):
+                raise ValueError
+            if len(v) == 10 and not monday(day) <= date.fromisoformat(v) <= day:
+                raise ValueError
+        week = _new_week()
+        ok = (all(num(s[k]) for k in ("rev", "saved_at", "saturated"))
               and all(isinstance(s[k], str) for k in ("gen", "pepper_check"))
-              and all(isinstance(k, str) and len(k) == 32 and isinstance(v, str) and len(v) in (1, 4, 7, 10)
-                      for k, v in s["users"].items())
-              and set(s["week"]) == set(_new_week()) and isinstance(s["month"]["rules"], dict)
-              and all(isinstance(s["base"][p], int) and isinstance(s["closed"][p], dict)
-                      for p in ("day", "week", "month", "year"))
-              and all(isinstance(s["incomplete"][p], int) for p in ("day", "week", "month", "year", "all")))
+              and set(s["week"]) == set(week)
+              and all(num(s["week"][k]) if week[k] == 0 else counters(s["week"][k]) for k in week)
+              and counters(s["month"]["rules"])
+              and all(num(s["base"][p]) and s["base"][p] <= len(s["users"]) for p in _PERIODS)
+              and all(s["incomplete"][p] in (0, 1) for p in (*_PERIODS, "all"))
+              and all(num(e["incomplete"]) and num(e["users"]) for p in _PERIODS for e in s["closed"][p].values()))
     except (KeyError, TypeError, ValueError, AttributeError):
         ok = False
     if not ok:
@@ -529,8 +590,8 @@ def _elapsed_clock():
     return lambda: time.clock_gettime(boottime)
 
 
-def from_env(rule_ids: dict[str, str], env=None) -> PeriodStats | None:
-    """환경변수 둘이 모두 있으면 PeriodStats, 아니면 None."""
+def from_env(rule_ids, env=None) -> PeriodStats | None:
+    """환경변수 둘이 모두 있으면 PeriodStats, 아니면 None. rule_ids는 켤 때만 부르는 함수다."""
     env = os.environ if env is None else env
     d, p = (env.get(ENV_DIR) or "").strip(), (env.get(ENV_PEPPER_DIR) or "").strip()
-    return PeriodStats(d, p, rule_ids) if d and p else None
+    return PeriodStats(d, p, rule_ids()) if d and p else None

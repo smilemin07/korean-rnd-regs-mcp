@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import random
+import re
 import stat
 import subprocess
 import sys
@@ -185,6 +186,8 @@ def R(**k):
     ("search_provision", True, R(errors=[{"code": "invalid_query"}], results=[]), ("not_found_input", None)),
     ("get_provision_detail", True, R(errors=[{"code": "not_found"}]), ("not_found_input", None)),
     ("search_manual", True, R(errors=[{"code": "manual_unavailable"}]), ("transient", None)),
+    ("search_provision", True, R(errors=[{"code": "brand_new"}], results=[]), ("unclassified", None)),
+    ("search_manual", True, R(errors=[{"code": "manual_b1_unavailable"}]), ("transient", None)),
     ("search_provision", True, R(results=[]), (None, "zero")),
     ("search_provision", True, R(results=[1]), (None, "ok")),
     ("search_manual", True, R(matches=[]), (None, "zero")),
@@ -272,6 +275,73 @@ def test_lasting_jump_is_accepted_after_an_hour(box):
         c.go(timedelta(minutes=5))
     s.note_call("search_provision", "a", True, OK)
     assert s._s["day"] == "2026-12-04" and len(s._s["users"]) == 1
+    c.go(2 * ONE)
+    s._tick()
+    d = closed(s, "day")
+    assert [d[f"2026-12-0{i}"]["incomplete"] for i in range(1, 6)] == [1, 1, 1, 1, 0]
+
+
+def test_lasting_jump_is_never_rolled_by_a_request(box):
+    """여러 날 마감은 스레드만 한다 — 요청이 이벤트 루프에서 하지 않게."""
+    c = Clock(T(2026, 12, 6))
+    s = box.make(c)
+    c.skew = timedelta(days=300)
+    s._tick()
+    c.go(timedelta(hours=2))
+    s.note_call("search_provision", "a", True, OK)
+    assert s._s["day"] == "2026-12-06" and not s._s["users"]
+    s._tick()
+    assert s._s["day"] > "2027-09-01"
+    assert all(e["incomplete"] for p in ("day", "week", "month", "year") for e in closed(s, p).values())
+
+
+def test_absurd_jump_turns_off(box):
+    c = Clock(T(2026, 12, 6))
+    s = box.make(c)
+    c.skew = timedelta(days=4000)
+    s._tick()
+    c.go(timedelta(hours=2))
+    with pytest.raises(up._Off, match="gap_too_long"):
+        s._tick()
+    s.note_call("search_provision", "a", True, OK)
+    assert not s._ready and json.loads((box.d / up.STATE_NAME).read_text())["day"] == "2026-12-06"
+
+
+def test_creeping_clock_is_caught(box):
+    c = Clock(T(2026, 12, 1))
+    s = box.make(c)
+    for _ in range(3):
+        c.skew += timedelta(minutes=2)
+        c.go(timedelta(seconds=10))
+        s._tick()
+    assert s._status[0] == "clock_hold"
+
+
+def test_slow_open_does_not_hold(box):
+    c = Clock(T(2026, 12, 1))
+    s = box.make(c, open_=False)
+    real = s._read_json
+    s._read_json = lambda *a: (c.go(timedelta(minutes=6)), real(*a))[1]
+    s._open()
+    s._tick()
+    s.note_call("search_provision", "a", True, OK)
+    assert s._status[0] == "ok" and len(s._s["users"]) == 1
+
+
+def test_clock_back_to_closed_day_marks_that_day(box):
+    c = Clock(T(2026, 12, 8, 1))
+    s = box.make(c)
+    c.go(ONE)
+    s._tick()
+    crash(s)
+    s = box.make(c)
+    c.go(ONE)
+    s._tick()
+    assert closed(s, "day")["2026-12-09"]["incomplete"] == 0
+    c.skew = timedelta(hours=-3)
+    s.note_call("search_provision", "a", True, OK)
+    s._tick()
+    assert s._status[0] == "clock_behind" and report(box)["closed"]["day"]["2026-12-09"]["incomplete"] == 1
 
 
 def test_backward_clock_does_not_reclose(box):
@@ -321,14 +391,37 @@ def test_calls_before_ready_mark_incomplete(box):
     assert s._s["incomplete"]["day"] == 1 and not s._s["users"]
 
 
+def test_calls_missed_across_midnight_mark_both_days(box):
+    c = Clock(T(2026, 12, 1, 23, 57))
+    box.make(c).stop()
+    s = box.make(c, open_=False)
+    c.go(timedelta(minutes=1))
+    s.note_call("search_provision", "a", True, OK)
+    c.go(timedelta(minutes=5))
+    s._open()
+    assert closed(s, "day")["2026-12-01"]["incomplete"] == 1 and s._s["incomplete"]["day"] == 1
+
+
+def test_report_is_rewritten_after_partial_save(box):
+    """상태만 저장되고 보고 파일은 못 쓴 채 꺼진 경우."""
+    c = Clock(T(2026, 12, 1))
+    s = box.make(c)
+    old = (box.d / up.REPORT_NAME).read_bytes()
+    c.go(ONE)
+    s._tick()
+    crash(s)
+    (box.d / up.REPORT_NAME).write_bytes(old)
+    box.make(c)
+    assert "2026-12-01" in report(box)["closed"]["day"]
+
+
 # --- 끄는 조건 ----------------------------------------------------------------
 def _off(box, c):
     s = box.make(c, open_=False)
     with pytest.raises(up._Off) as e:
         s._open()
     s.note_call("search_provision", "a", True, OK)  # 꺼져 있어도 조용하다
-    if s._lock_fd is not None:
-        crash(s)
+    assert s._lock_fd is None  # 실패한 채로 잠금을 쥐고 있지 않는다
     return str(e.value)
 
 
@@ -355,10 +448,19 @@ def test_off_reasons_never_overwrite(box):
     st.write_text(good.decode().replace('"schema": 1', '"schema": 2')); check("schema_mismatch")  # noqa: E702
     st.unlink(); check("state_missing")  # noqa: E702
     pp.write_text("cd" * 32); check("pepper_mismatch")  # noqa: E702
-    pp.write_text("short"); check("pepper_too_short")  # noqa: E702
+    pp.write_text("short"); check("pepper_bad_format")  # noqa: E702
     pp.unlink(); check("pepper_unreadable")  # noqa: E702
     old = json.loads(good); old["rev"] = 0; st.write_text(json.dumps(old)); check("state_older_than_report")  # noqa: E702
     check("gap_too_long", Clock(T(2028, 3, 1)))
+    rp.write_text('{"gen": 1}'); check("report_corrupt")  # noqa: E702
+    h = next(iter(json.loads(good)["users"]))
+    for path, v in ((("users", h), "xxxxxxxxxx"), (("users", h), "2026-12-99"), (("users", h), "2026-12-05"),
+                    (("users", h), "2026-13"), (("users", "short"), "*"), (("week", "tools"), []), (("week", "tools"), {"a": "1"}),
+                    (("week", "http_no_key"), "1"), (("month", "rules"), 1), (("base", "day"), 99), (("incomplete", "all"), 7)):
+        x = json.loads(good)
+        x[path[0]][path[1]] = v
+        st.write_text(json.dumps(x))
+        check("state_corrupt")
     box.make(c)  # 원래대로면 다시 켜진다
 
 
@@ -379,6 +481,7 @@ def test_second_process_is_locked_out_and_rereads(box):
     b = box.make(c, open_=False)
     with pytest.raises(up._Off, match="locked"):
         b._open()
+    assert b._lock_fd is None
     a.note_call("search_provision", "x", True, OK)
     a._tick()
     crash(a)
@@ -448,6 +551,68 @@ def test_hung_disk_does_not_block_requests(box, monkeypatch):
     assert took < 0.5
 
 
+def test_real_write_error_leaves_old_file_and_no_fd(box):
+    if os.geteuid() == 0:
+        pytest.skip("root는 권한 오류가 나지 않는다")
+    s = box.make(Clock(T(2026, 12, 1)))
+    before = (box.d / up.STATE_NAME).read_bytes()
+    s.note_call("search_provision", "a", True, OK)
+    box.d.chmod(0o500)
+    fds = len(os.listdir("/proc/self/fd")) if os.path.isdir("/proc/self/fd") else 0
+    for _ in range(20):
+        s._tick()
+    assert s._status[:2] == ("save_error", "PermissionError") and (box.d / up.STATE_NAME).read_bytes() == before
+    assert not fds or len(os.listdir("/proc/self/fd")) == fds
+    box.d.chmod(0o700)
+    s._tick()
+    assert s._status[0] == "ok" and not [n for n in os.listdir(box.d) if n.endswith(".tmp")]
+
+
+def test_log_is_never_written_inside_the_lock(box, monkeypatch):
+    c = Clock(T(2026, 12, 1))
+    s = box.make(c)
+    seen = []
+    monkeypatch.setattr(up.logger, "info", lambda *a: seen.append(s._lock.locked()))
+    c.skew = timedelta(hours=2)
+    s._tick()
+    s._tick()
+    c.skew = timedelta(0)
+    s._tick()
+    s._tick()
+    assert len(seen) == 2 and not any(seen)
+
+
+def test_thread_recovers_after_folder_appears(tmp_path, box, monkeypatch):
+    monkeypatch.setattr(up, "RETRY_S", 0.02)
+    monkeypatch.setattr(up, "TICK_S", 0.02)
+    d = tmp_path / "late"
+    s = up.PeriodStats(str(d), str(box.p), {})
+    s.start()
+
+    def until(f):
+        end = time.time() + 5
+        while not f() and time.time() < end:
+            time.sleep(0.01)
+        assert f()
+    until(lambda: s._status[0] == "off")
+    d.mkdir()
+    until(lambda: s._status[0] == "ok")
+    s.note_call("search_provision", "a", True, OK)
+    s._roll = lambda *a, **k: 1 / 0  # 예상 못 한 오류 → 버리고 파일부터 다시
+    until(lambda: s._status[1] == "ZeroDivisionError")
+    del s._roll
+    until(lambda: s._status[0] == "ok")
+    assert s._lock_fd is not None and s._s["incomplete"]["day"] == 1
+    s.stop()
+
+
+def test_same_folder_for_secret_is_refused(box):
+    (box.d / "pepper").write_text("ab" * 32)
+    s = up.PeriodStats(str(box.d), str(box.d), {})
+    with pytest.raises(up._Off, match="pepper_in_data_dir"):
+        s._open()
+
+
 def test_users_cap(box, monkeypatch):
     monkeypatch.setattr(up, "USERS_CAP", 3)
     s = box.make(Clock(T(2026, 12, 1)))
@@ -485,10 +650,10 @@ def test_sigkill_during_writes_leaves_valid_file(box):
 
 # --- 서버 연결 ----------------------------------------------------------------
 def test_env_both_required():
-    assert up.from_env({}, env={}) is None
-    assert up.from_env({}, env={up.ENV_DIR: "/x"}) is None
-    assert up.from_env({}, env={up.ENV_PEPPER_DIR: "/x", up.ENV_DIR: " "}) is None
-    assert up.from_env({}, env={up.ENV_PEPPER_DIR: "/y", up.ENV_DIR: "/x"}) is not None
+    assert up.from_env(dict, env={}) is None
+    assert up.from_env(dict, env={up.ENV_DIR: "/x"}) is None
+    assert up.from_env(dict, env={up.ENV_PEPPER_DIR: "/x", up.ENV_DIR: " "}) is None
+    assert up.from_env(dict, env={up.ENV_PEPPER_DIR: "/y", up.ENV_DIR: "/x"}) is not None
 
 
 def _run_http(monkeypatch):
@@ -534,7 +699,53 @@ def test_middleware_passes_verified_flag_and_same_result(monkeypatch):
     assert got == [("search_provision", "vk", True, OK)]
 
 
+def test_asgi_layer_counts_keyless_mcp_requests(monkeypatch):
+    got = []
+    monkeypatch.setattr(main, "_period_stats", SimpleNamespace(note_http=lambda *a: got.append(a)))
+
+    async def app(scope, receive, send):
+        return None
+    for q in (b"", b"oc=k"):
+        asyncio.run(main._OCKeyMiddleware(app)({"type": "http", "path": "/mcp", "query_string": q}, None, None))
+    assert got == [("/mcp", False), ("/mcp", True)]
+
+
+def test_real_tool_result_goes_through(box, monkeypatch):
+    """fastmcp의 진짜 도구 결과로 분류·이용자·응답 불변을 확인한다."""
+    from fastmcp import Client
+
+    async def go():
+        async with Client(main.mcp) as c:
+            out = [(await c.call_tool("search_manual", {"query": q})).structured_content for q in ("학생인건비", "없는말없는말")]
+            try:
+                await c.call_tool("no_such_tool", {})
+            except Exception:  # noqa: BLE001
+                pass
+            return out
+    base = asyncio.run(go())
+    s = box.make(Clock(T(2026, 12, 1)))
+    mw = main._UsageMiddleware()
+    monkeypatch.setattr(main, "_period_stats", s)
+    old = [m for m in main.mcp.middleware if isinstance(m, main._UsageMiddleware)]  # 다른 시험이 남긴 것
+    for m in old:
+        main.mcp.middleware.remove(m)
+    main.mcp.add_middleware(mw)
+    tok = main._request_api_key.set("vk2")
+    main._verified_keys["vk2"] = None
+    try:
+        assert asyncio.run(go()) == base
+    finally:
+        main.mcp.middleware.remove(mw)
+        main.mcp.middleware.extend(old)
+        main._request_api_key.reset(tok)
+        main._verified_keys.pop("vk2", None)
+    w = s._s["week"]
+    assert w["search"] == {"search_manual_ok": 1, "search_manual_zero": 1} and w["fail"] == {"no_result": 1}
+    assert w["tools"] == {"search_manual": 2, "other": 1} and len(s._s["users"]) == 1
+
+
 def test_manifest_titles_are_unique():
     """상세 응답에는 규정 제목만 있어 제목으로 규정을 찾는다 — 제목이 겹치면 규정별 조회가 섞인다."""
     m = main.load_manifest()
     assert len({r.title for r in m}) == len(m)
+    assert all(re.fullmatch(r"[a-z0-9_]{1,60}", r.id) for r in m)  # 노트 스크립트가 받는 이름

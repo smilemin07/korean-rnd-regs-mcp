@@ -70,6 +70,10 @@ def test_stops_without_touching_note(made, tmp_path, capsys):
     bad["closed"]["day"]["2026-12-28"]["x|y"] = 1
     bad["closed"]["week"]["2026-12-28"]["tools"] = {"a|b": 1}
     assert "해석" in stop(json.dumps(bad))
+    for f in ("calls", "tools"):
+        bad = json.loads(text)
+        del bad["closed"]["week"]["2026-12-28"][f]
+        assert "해석" in stop(json.dumps(bad))
     other = tmp_path / "other.md"
     other.write_text("# 다른 노트\n")
     assert "만든 노트가 아닙니다" in stop(text, note=other) and other.read_text() == "# 다른 노트\n"
