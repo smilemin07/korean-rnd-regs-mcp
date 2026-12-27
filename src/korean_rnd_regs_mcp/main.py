@@ -57,6 +57,7 @@ from .manual import (
     manual_meta_block,
     mdot_normalize,
 )
+from . import usage_periods as _usage_periods
 from .usage_stats import classify_result as _usage_classify_result
 from .usage_stats import stats as _usage_stats
 from .provision_id import (
@@ -4508,6 +4509,22 @@ async def _run_stdio() -> None:
     await mcp.run_stdio_async()
 
 
+# 기간별 이용 현황(usage_periods). 환경변수 둘이 모두 있는 HTTP 서버에서만 _run_http가 채운다.
+_period_stats: _usage_periods.PeriodStats | None = None
+
+
+def _start_period_stats() -> None:
+    """켤 수 있으면 켠다. 실패해도 서버는 집계 없이 그대로 뜬다(디스크 작업은 전부 자기 스레드에서)."""
+    global _period_stats
+    try:
+        s = _usage_periods.from_env({r.title: r.id for r in load_manifest()})
+        if s is not None:
+            s.start()
+            _period_stats = s
+    except Exception:  # noqa: BLE001
+        logger.warning("event=usage_store status=off reason=setup_failed")
+
+
 class _OCKeyMiddleware:
     """ASGI middleware: URL의 ?oc= 파라미터를 추출하여 요청별 LAW_API_KEY로 설정."""
 
@@ -4520,6 +4537,8 @@ class _OCKeyMiddleware:
             qs = scope.get("query_string", b"").decode()
             params = parse_qs(qs)
             oc = params.get("oc", [""])[0]
+            if _period_stats is not None:
+                _period_stats.note_http(scope.get("path", ""), bool(oc))
             token = _request_api_key.set(oc)
             token_http = _is_http_request.set(True)  # v0.2.11: HTTP transport 신호(no-oc 차단용)
             try:
@@ -4539,6 +4558,7 @@ class _UsageMiddleware(_FastMCPMiddleware):
     없는 도구·인자 오류·도구 예외도 여기를 지나며 result가 None으로 남는다(Fable 실측 2026-10-27) —
     tool_calls에는 들어가고 이용자에서는 빠진다. 도구 이름은 클라이언트 입력이라 로그에 쓰지 않는다.
     키는 세션 생성 때 묶인 값(_request_api_key)을 그대로 쓰고, usage_stats가 메모리 HMAC으로만 다룬다.
+    기간별 집계(usage_periods)를 켠 서버에서는 같은 호출을 그쪽에도 넘긴다. 키 원문은 어느 쪽도 저장하지 않는다.
     """
 
     async def on_call_tool(self, context, call_next):
@@ -4553,6 +4573,10 @@ class _UsageMiddleware(_FastMCPMiddleware):
                     _request_api_key.get(""),
                     _usage_classify_result(result),
                 )
+                if _period_stats is not None:
+                    _key = _request_api_key.get("")
+                    _period_stats.note_call(
+                        str(getattr(context.message, "name", "") or ""), _key, _key in _verified_keys, result)
             except Exception:  # noqa: BLE001 — 집계가 도구 응답을 바꾸지 않게
                 pass
 
@@ -4581,6 +4605,7 @@ async def _run_http(host: str, port: int) -> None:
         _usage_stats.enable()
     except Exception:  # noqa: BLE001
         logger.warning("event=daily_usage_disabled reason=setup_failed")
+    _start_period_stats()
     from starlette.middleware import Middleware
     await mcp.run_http_async(
         transport="streamable-http",
