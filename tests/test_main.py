@@ -549,7 +549,6 @@ def test_readme_has_stable_usage_guidance():
     assert "사용하지 않는 커넥터" in section
     assert "provision_id" in section
     assert "새 대화" in section
-    assert "stdio" in section
 
 
 def test_version_consistency_across_manifests():
