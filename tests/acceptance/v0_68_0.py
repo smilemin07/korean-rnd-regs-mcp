@@ -2,7 +2,7 @@
 
 읽는 법(비프로그래머용): 이번 릴리스는 도구 응답을 바꾸지 않습니다(contract 0.41.0 유지·입력 스키마 무변·재연결 불요).
 새 기능은 환경변수 2개가 있는 HTTP 서버에서만 켜집니다. 그래서 아래 CHECKS는 v0.67.0 spec을 그대로 다시 보는 무회귀 확인입니다.
-단 '제재부가금' 하한은 15 → 14입니다(2026-12-28 운영 v0.67.0과 새 코드가 같은 14건 — 규정 쪽 변화).
+단 하한 2개를 낮췄습니다: '제재부가금' 15 → 14, '연구개발비' 18 → 15(2026-12-28 같은 시각에 v0.67.0 코드와 응답 바이트가 같음 — 규정 쪽 변화).
 기능을 켠 상태의 확인은 tests/test_usage_periods.py와 M8 후보 컨테이너가 맡습니다.
 
 검증(asserts) 종류 5가지 고정(run.py):
@@ -31,7 +31,7 @@ CHECKS = [
         "asserts": [
             {"kind": "fetched_ok", "rule_set_id": "rnd_funding_standard"},                # 회귀=BLOCK 후보
             {"kind": "fetched_ok", "rule_set_id": "innovation_decree"},                   # 회귀=BLOCK 후보
-            {"kind": "returned_not_below", "value": 18},                                  # 회귀=BLOCK 후보 — v0.58.0 코드 2026-10-24 실측
+            {"kind": "returned_not_below", "value": 15},                                  # 회귀=BLOCK 후보 — 2026-12-28 실측(운영 v0.67.0 코드도 같은 15건·응답 바이트 동일, 연구개발비 사용 기준 개정)
             {"kind": "field_equals", "path": "search_note", "value": "<missing>"},       # WARN
             {"kind": "absent_error_code", "value": "auth_failed"},                        # WARN
             {"kind": "absent_error_code", "value": "timeout"},                            # WARN
