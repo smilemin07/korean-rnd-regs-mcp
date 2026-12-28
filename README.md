@@ -6,6 +6,8 @@
 [![Python](https://img.shields.io/pypi/pyversions/korean-rnd-regs-mcp.svg)](https://pypi.org/project/korean-rnd-regs-mcp/)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
+**[개인정보 처리방침](https://github.com/smilemin07/korean-rnd-regs-mcp/blob/main/PRIVACY.md)**
+
 연구행정 규정 검토용 MCP server. AI를 활용하여 아래와 같은 정보를 얻을 수 있습니다.
 
 - 관련 규정 확인: 특정 사례의 규정 검토를 위해 확인이 필요한 규정의 조문 출력
@@ -286,6 +288,7 @@ https://mcp.rndmanagers.org/mcp?oc=여기에_API_Key를_기재
 
 - 예: API Key가 `abc123`이면 `https://mcp.rndmanagers.org/mcp?oc=abc123`
   - API Key는 보안에 유의하여 관리 필요
+  - 이 주소로 연결하면 API Key, 입력한 내용, 답변이 운영자의 서버와 Cloudflare를 지남([개인정보 처리방침](https://github.com/smilemin07/korean-rnd-regs-mcp/blob/main/PRIVACY.md))
 
 | 사용하는 AI | 안내 | 참고 |
 |---|---|---|
