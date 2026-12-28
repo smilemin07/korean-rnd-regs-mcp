@@ -666,7 +666,7 @@ twine check dist/*
 1. [open.law.go.kr](https://open.law.go.kr) 로그인 → '마이페이지' → 'API인증키관리'에서 API Key를 새 값으로 변경
 2. 사용 중인 AI의 연결 주소에서 `oc=` 뒷부분을 새 API Key로 교체
 
-취약점 신고, 직접 설치할 때의 주의: [SECURITY.md](SECURITY.md)
+취약점 신고: [SECURITY.md](SECURITY.md)
 
 ---
 
