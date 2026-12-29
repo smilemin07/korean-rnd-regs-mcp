@@ -669,16 +669,25 @@ def test_sigkill_during_writes_leaves_valid_file(box):
         "while True:\n i+=1;s.note_call('search_provision',f'{sys.argv[3]}-{i%50}',True,r);time.sleep(0.0005)\n"
         " if i==60: print('go',flush=True)")
     env = {**os.environ, "PYTHONPATH": os.path.dirname(os.path.dirname(up.__file__))}
+    def saved():
+        f = box.d / up.STATE_NAME
+        return len(json.loads(f.read_text())["users"]) if f.exists() else 0
     last = 0
     for n in range(6):
         p = subprocess.Popen([sys.executable, "-c", code, str(box.d), str(box.p), f"r{n}"], stdout=subprocess.PIPE, env=env)
         assert p.stdout.readline().strip() == b"go"
-        time.sleep(0.05 + 0.013 * n)
+        # 디스크가 느린 곳(CI)에서도 새 저장이 한 번은 끝난 뒤에 죽인다
+        end = time.time() + 20
+        while saved() <= last and time.time() < end:
+            time.sleep(0.005)
+        seen = saved()
+        assert seen > last
+        time.sleep(0.013 * n)
         p.kill()
         p.wait()
         s = json.loads((box.d / up.STATE_NAME).read_text())
         up._validate(s)
-        assert len(s["users"]) > last
+        assert len(s["users"]) >= seen  # 죽기 전에 저장된 것은 줄지 않는다
         last = len(s["users"])
 
 
