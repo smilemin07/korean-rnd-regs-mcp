@@ -6,7 +6,7 @@
 [![Python](https://img.shields.io/pypi/pyversions/korean-rnd-regs-mcp.svg)](https://pypi.org/project/korean-rnd-regs-mcp/)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
-**[개인정보 처리방침](https://github.com/smilemin07/korean-rnd-regs-mcp/blob/main/PRIVACY.md)**
+**[개인정보 처리방침](https://github.com/smilemin07/korean-rnd-regs-mcp/blob/main/PRIVACY.md)** (2026. 12. 30. 개정, [바뀐 점](https://github.com/smilemin07/korean-rnd-regs-mcp/blob/main/PRIVACY.md#8-변경))
 
 연구행정 규정 검토용 MCP server. AI를 활용하여 아래와 같은 정보를 얻을 수 있습니다.
 
@@ -685,6 +685,11 @@ twine check dist/*
 이슈·PR 환영합니다: https://github.com/smilemin07/korean-rnd-regs-mcp/issues
 
 ## Changelog
+
+### 2026. 12. 29.-12. 30.: v0.68.0
+
+- 원격 서버에 누적 이용자 Count 기능 추가
+  - API Key는 저장하지 않고, 키를 비밀값과 섞어 바꾼 값과 최근 이용 날짜를 저장
 
 ### 2026. 12. 28.: 문서
 
